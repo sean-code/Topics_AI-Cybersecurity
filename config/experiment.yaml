@@ -1,0 +1,24 @@
+project:
+  name: chuad-unsw-nb15
+  seeds: [42, 123, 2026]
+
+data:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  train_file: UNSW_NB15_training-set.csv
+  test_file: UNSW_NB15_testing-set.csv
+  val_fraction: 0.15
+  withheld_categories:
+    - Analysis
+    - Backdoor
+
+training:
+  batch_size: 256
+  optimizer: adam
+  lr: 0.001
+  weight_decay: 0.0001
+  epochs: 40
+  early_stopping_patience: 6
+
+hybrid:
+  anomaly_percentile: 0.95
