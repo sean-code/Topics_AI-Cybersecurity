@@ -1,8 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
-
-import joblib
+from typing import Dict, List, Optional, Sequence, Tuple
+import json
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
@@ -16,46 +15,49 @@ DROP_COLS = {"id", "label", "attack_cat"}
 
 
 @dataclass
-class ProcessedDataBundle:
+class PreparedDataset:
     X_train: np.ndarray
     y_train_cls: np.ndarray
     y_train_bin: np.ndarray
-    normal_train_mask: np.ndarray
+    attack_train: np.ndarray
 
     X_val: np.ndarray
     y_val_cls: np.ndarray
     y_val_bin: np.ndarray
-    normal_val_mask: np.ndarray
+    attack_val: np.ndarray
+
+    X_val_normal: np.ndarray
 
     X_test: np.ndarray
     y_test_cls: np.ndarray
     y_test_bin: np.ndarray
-    test_attack_cats: np.ndarray
-    is_unseen_test_mask: np.ndarray
+    attack_test: np.ndarray
 
-    label_to_idx: Dict[str, int]
-    idx_to_label: Dict[int, str]
+    class_to_idx: Dict[str, int]
+    idx_to_class: Dict[int, str]
     feature_names: List[str]
+    withheld_categories: List[str]
 
 
-def _normalize_attack_cat(df: pd.DataFrame) -> pd.Series:
-    cats = df["attack_cat"].fillna("Normal").astype(str).str.strip()
-    cats = cats.replace({"": "Normal", "nan": "Normal", "None": "Normal"})
+def normalize_attack_cat(df: pd.DataFrame) -> pd.Series:
+    if "attack_cat" in df.columns:
+        cats = df["attack_cat"].fillna("Normal").astype(str).str.strip()
+        cats = cats.replace({"": "Normal", "nan": "Normal", "None": "Normal"})
+        return cats
     if "label" in df.columns:
-        cats = np.where(df["label"] == 0, "Normal", cats)
-    return pd.Series(cats, index=df.index)
+        return np.where(df["label"] == 0, "Normal", "Attack")
+    raise ValueError("Dataset must contain 'attack_cat' or 'label'.")
 
 
-def _clean_numeric_inf(df: pd.DataFrame, num_cols: List[str]) -> pd.DataFrame:
+def _clean_numeric_frame(df: pd.DataFrame, numeric_cols: Sequence[str]) -> pd.DataFrame:
     out = df.copy()
-    for col in num_cols:
-        vals = pd.to_numeric(out[col], errors="coerce").to_numpy(dtype=np.float64)
-        vals[~np.isfinite(vals)] = np.nan
-        out[col] = vals
+    for col in numeric_cols:
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+        out[col] = out[col].replace([np.inf, -np.inf], np.nan)
     return out
 
 
-def build_preprocessor(num_cols: List[str], cat_cols: List[str]) -> ColumnTransformer:
+def build_preprocessor(numeric_cols: List[str], categorical_cols: List[str]) -> ColumnTransformer:
     num_pipe = Pipeline(
         steps=[
             ("imputer", SimpleImputer(strategy="median")),
@@ -64,129 +66,178 @@ def build_preprocessor(num_cols: List[str], cat_cols: List[str]) -> ColumnTransf
     )
     cat_pipe = Pipeline(
         steps=[
-            ("imputer", SimpleImputer(strategy="constant", fill_value="missing")),
+            ("imputer", SimpleImputer(strategy="constant", fill_value="MISSING")),
             ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
         ]
     )
     return ColumnTransformer(
         transformers=[
-            ("num", num_pipe, num_cols),
-            ("cat", cat_pipe, cat_cols),
+            ("num", num_pipe, numeric_cols),
+            ("cat", cat_pipe, categorical_cols),
         ],
         remainder="drop",
     )
 
 
 def prepare_unsw_splits(
-    raw_dir: Path,
-    train_file: str = "UNSW_NB15_training-set.csv",
-    test_file: str = "UNSW_NB15_testing-set.csv",
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
     val_fraction: float = 0.15,
-    withheld_categories: Optional[List[str]] = None,
     seed: int = 42,
-    save_dir: Optional[Path] = None,
-) -> ProcessedDataBundle:
-    withheld = set(withheld_categories or ["Analysis", "Backdoor"])
+    withheld_categories: Optional[Sequence[str]] = None,
+) -> PreparedDataset:
+    withheld = [c.strip() for c in (withheld_categories or [])]
+    withheld_set = set(withheld)
 
-    train_raw = pd.read_csv(raw_dir / train_file)
-    test_raw = pd.read_csv(raw_dir / test_file)
+    train_cats = normalize_attack_cat(train_df)
+    test_cats = normalize_attack_cat(test_df)
 
-    train_cats = _normalize_attack_cat(train_raw)
-    test_cats = _normalize_attack_cat(test_raw)
+    train_bin = (
+        train_df["label"].astype(int).to_numpy()
+        if "label" in train_df.columns
+        else (train_cats != "Normal").astype(int).to_numpy()
+    )
+    test_bin = (
+        test_df["label"].astype(int).to_numpy()
+        if "label" in test_df.columns
+        else (test_cats != "Normal").astype(int).to_numpy()
+    )
 
-    feature_cols = [c for c in train_raw.columns if c not in DROP_COLS]
-    cat_cols = [c for c in feature_cols if train_raw[c].dtype == "object" or str(train_raw[c].dtype) == "category"]
-    num_cols = [c for c in feature_cols if c not in cat_cols]
+    feature_cols = [c for c in train_df.columns if c not in DROP_COLS]
+    missing_in_test = [c for c in feature_cols if c not in test_df.columns]
+    if missing_in_test:
+        raise ValueError(f"Test set missing expected feature columns: {missing_in_test}")
 
-    train_clean = _clean_numeric_inf(train_raw[feature_cols], num_cols)
-    test_clean = _clean_numeric_inf(test_raw[feature_cols], num_cols)
+    X_raw_train = train_df[feature_cols].copy()
+    X_raw_test = test_df[feature_cols].copy()
 
-    # Filter withheld attack categories out of the training/validation pool only
-    keep_mask = ~train_cats.isin(withheld)
-    pool_df = train_clean.loc[keep_mask].reset_index(drop=True)
-    pool_cats = train_cats.loc[keep_mask].reset_index(drop=True)
-    pool_bin = (pool_cats != "Normal").astype(np.int64).to_numpy()
+    categorical_cols = [
+        c for c in feature_cols
+        if X_raw_train[c].dtype == object or str(X_raw_train[c].dtype) == "category"
+    ]
+    numeric_cols = [c for c in feature_cols if c not in categorical_cols]
 
-    known_classes = sorted(pool_cats.unique().tolist())
-    label_to_idx = {label: idx for idx, label in enumerate(known_classes)}
-    idx_to_label = {idx: label for label, idx in label_to_idx.items()}
-    pool_cls = pool_cats.map(label_to_idx).to_numpy(dtype=np.int64)
+    X_raw_train = _clean_numeric_frame(X_raw_train, numeric_cols)
+    X_raw_test = _clean_numeric_frame(X_raw_test, numeric_cols)
 
-    X_tr_df, X_va_df, y_tr_cls, y_va_cls, y_tr_bin, y_va_bin, cats_tr, cats_va = train_test_split(
-        pool_df,
-        pool_cls,
-        pool_bin,
-        pool_cats,
+    # Split official train into train + validation BEFORE fitting preprocessors
+    indices = np.arange(len(X_raw_train))
+    tr_idx, val_idx = train_test_split(
+        indices,
         test_size=val_fraction,
         random_state=seed,
-        stratify=pool_cls,
+        stratify=train_cats.to_numpy(),
     )
 
-    preprocessor = build_preprocessor(num_cols=num_cols, cat_cols=cat_cols)
-    X_train = preprocessor.fit_transform(X_tr_df).astype(np.float32)
-    X_val = preprocessor.transform(X_va_df).astype(np.float32)
-    X_test = preprocessor.transform(test_clean).astype(np.float32)
+    # Withhold selected attack categories from supervised training rows
+    tr_cats_all = train_cats.to_numpy()[tr_idx]
+    keep_supervised_mask = np.array([c not in withheld_set for c in tr_cats_all])
+    sup_tr_idx = tr_idx[keep_supervised_mask]
 
-    test_cats_arr = test_cats.to_numpy()
-    y_test_bin = (test_cats_arr != "Normal").astype(np.int64)
-    # Unseen test samples belong to withheld categories (-1 in known multi-class index)
-    y_test_cls = np.array([label_to_idx.get(c, -1) for c in test_cats_arr], dtype=np.int64)
-    is_unseen_test_mask = np.isin(test_cats_arr, list(withheld))
+    known_classes = sorted(set(train_cats.to_numpy()[sup_tr_idx].tolist()) - withheld_set)
+    if "Normal" not in known_classes:
+        known_classes = ["Normal"] + [c for c in known_classes if c != "Normal"]
 
-    normal_train_mask = cats_tr.to_numpy() == "Normal"
-    normal_val_mask = cats_va.to_numpy() == "Normal"
+    class_to_idx = {cls_name: idx for idx, cls_name in enumerate(known_classes)}
+    idx_to_class = {idx: cls_name for cls_name, idx in class_to_idx.items()}
+    unknown_cls_idx = len(known_classes)
 
-    feature_names = list(preprocessor.get_feature_names_out())
-    
+    def encode_targets(cats_arr: np.ndarray) -> np.ndarray:
+        return np.array([class_to_idx.get(c, unknown_cls_idx) for c in cats_arr], dtype=np.int64)
 
-    bundle = ProcessedDataBundle(
+    preprocessor = build_preprocessor(numeric_cols, categorical_cols)
+    preprocessor.fit(X_raw_train.iloc[sup_tr_idx])
+
+    X_train = preprocessor.transform(X_raw_train.iloc[sup_tr_idx]).astype(np.float32)
+    X_val = preprocessor.transform(X_raw_train.iloc[val_idx]).astype(np.float32)
+    X_test = preprocessor.transform(X_raw_test).astype(np.float32)
+
+    val_cats_arr = train_cats.to_numpy()[val_idx]
+    val_normal_mask = val_cats_arr == "Normal"
+    X_val_normal = X_val[val_normal_mask]
+
+    try:
+        feat_names = list(preprocessor.get_feature_names_out())
+    except Exception:
+        feat_names = [f"f_{i}" for i in range(X_train.shape[1])]
+
+    return PreparedDataset(
         X_train=X_train,
-        y_train_cls=y_tr_cls,
-        y_train_bin=y_tr_bin,
-        normal_train_mask=normal_train_mask,
+        y_train_cls=encode_targets(train_cats.to_numpy()[sup_tr_idx]),
+        y_train_bin=train_bin[sup_tr_idx],
+        attack_train=train_cats.to_numpy()[sup_tr_idx],
         X_val=X_val,
-        y_val_cls=y_va_cls,
-        y_val_bin=y_va_bin,
-        normal_val_mask=normal_val_mask,
+        y_val_cls=encode_targets(val_cats_arr),
+        y_val_bin=train_bin[val_idx],
+        attack_val=val_cats_arr,
+        X_val_normal=X_val_normal,
         X_test=X_test,
-        y_test_cls=y_test_cls,
-        y_test_bin=y_test_bin,
-        test_attack_cats=test_cats_arr,
-        is_unseen_test_mask=is_unseen_test_mask,
-        label_to_idx=label_to_idx,
-        idx_to_label=idx_to_label,
-        feature_names=feature_names,
+        y_test_cls=encode_targets(test_cats.to_numpy()),
+        y_test_bin=test_bin,
+        attack_test=test_cats.to_numpy(),
+        class_to_idx=class_to_idx,
+        idx_to_class=idx_to_class,
+        feature_names=feat_names,
+        withheld_categories=withheld,
     )
 
-    if save_dir is not None:
-        save_dir.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            save_dir / f"unsw_processed_seed{seed}.npz",
-            X_train=bundle.X_train,
-            y_train_cls=bundle.y_train_cls,
-            y_train_bin=bundle.y_train_bin,
-            normal_train_mask=bundle.normal_train_mask,
-            X_val=bundle.X_val,
-            y_val_cls=bundle.y_val_cls,
-            y_val_bin=bundle.y_val_bin,
-            normal_val_mask=bundle.normal_val_mask,
-            X_test=bundle.X_test,
-            y_test_cls=bundle.y_test_cls,
-            y_test_bin=bundle.y_test_bin,
-            test_attack_cats=bundle.test_attack_cats,
-            is_unseen_test_mask=bundle.is_unseen_test_mask,
-        )
-        joblib.dump(
-            {
-                "preprocessor": preprocessor,
-                "label_to_idx": label_to_idx,
-                "idx_to_label": idx_to_label,
-                "feature_names": feature_names,
-                "num_cols": num_cols,
-                "cat_cols": cat_cols,
-                "withheld_categories": sorted(withheld),
-            },
-            save_dir / f"preprocessor_seed{seed}.joblib",
-        )
 
-    return bundle
+def save_prepared_dataset(prepared: PreparedDataset, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        out_dir / "unsw_prepared.npz",
+        X_train=prepared.X_train,
+        y_train_cls=prepared.y_train_cls,
+        y_train_bin=prepared.y_train_bin,
+        attack_train=prepared.attack_train,
+        X_val=prepared.X_val,
+        y_val_cls=prepared.y_val_cls,
+        y_val_bin=prepared.y_val_bin,
+        attack_val=prepared.attack_val,
+        X_val_normal=prepared.X_val_normal,
+        X_test=prepared.X_test,
+        y_test_cls=prepared.y_test_cls,
+        y_test_bin=prepared.y_test_bin,
+        attack_test=prepared.attack_test,
+    )
+    meta = {
+        "input_dim": int(prepared.X_train.shape[1]),
+        "num_known_classes": int(len(prepared.class_to_idx)),
+        "class_to_idx": prepared.class_to_idx,
+        "idx_to_class": {str(k): v for k, v in prepared.idx_to_class.items()},
+        "withheld_categories": prepared.withheld_categories,
+        "feature_count": len(prepared.feature_names),
+    }
+    (out_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+
+def run_preprocessing_cli(
+    raw_dir: Path = Path("data/raw"),
+    train_file: str = "UNSW_NB15_training-set.csv",
+    test_file: str = "UNSW_NB15_testing-set.csv",
+    out_dir: Path = Path("data/processed"),
+    val_fraction: float = 0.15,
+    seed: int = 42,
+    withheld_categories: Optional[List[str]] = None,
+) -> Tuple[PreparedDataset, Path]:
+    train_df = pd.read_csv(raw_dir / train_file)
+    test_df = pd.read_csv(raw_dir / test_file)
+    prepared = prepare_unsw_splits(
+        train_df=train_df,
+        test_df=test_df,
+        val_fraction=val_fraction,
+        seed=seed,
+        withheld_categories=withheld_categories,
+    )
+    save_prepared_dataset(prepared, out_dir)
+    return prepared, out_dir / "unsw_prepared.npz"
+
+
+if __name__ == "__main__":
+    prep, saved_path = run_preprocessing_cli(
+        withheld_categories=["Analysis", "Backdoor"],
+    )
+    print(f"Saved processed arrays to: {saved_path}")
+    print(f"X_train: {prep.X_train.shape}, X_val: {prep.X_val.shape}, X_test: {prep.X_test.shape}")
+    print(f"Known classes ({len(prep.class_to_idx)}): {prep.class_to_idx}")
+    print(f"Withheld categories: {prep.withheld_categories}")
