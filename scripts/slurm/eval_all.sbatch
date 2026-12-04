@@ -1,4 +1,5 @@
 #!/bin/bash
+#SBATCH -p compute
 #SBATCH --job-name=chuad_eval_all
 #SBATCH --output=experiments/results/slurm_eval_%j.out
 #SBATCH --error=experiments/results/slurm_eval_%j.err
