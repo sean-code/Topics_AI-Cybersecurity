@@ -1,0 +1,133 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{hyperref}
+
+
+
+\usepackage{placeins} 
+
+
+\begin{document}
+
+\title{Beyond Accuracy: Calibrated Hybrid Unseen-Attack Detection Under Distribution Shift}
+
+\author{\IEEEauthorblockN{John Kangethe}
+\IEEEauthorblockA{\textit{Department of Computer Science} \\
+\textit{University of South Dakota}\\
+Vermillion, SD, USA}}
+
+\maketitle
+
+\begin{abstract}
+Supervised deep-learning intrusion detection systems (IDS) often achieve strong accuracy on familiar network traffic but degrade when confronted with previously unseen attack categories or feature distribution shifts. We present \textbf{Calibrated Hybrid Unseen-Attack Detection (CHUAD)}, a reproducible PyTorch evaluation framework studied on the UNSW-NB15 benchmark. CHUAD pairs supervised multi-class neural classifiers---Multilayer Perceptron (MLP), 1D Convolutional Neural Network (1D-CNN), and Feature-Tokenizer Transformer (FT-Transformer)---trained on eight known traffic classes with a normal-traffic Autoencoder calibrated at the 95th percentile of validation normal reconstruction errors ($\tau$) without test-set leakage. Evaluated across three random seeds (42, 123, 2026) under a category-holdout protocol that withholds \textit{Analysis} (677 test flows) and \textit{Backdoor} (583 test flows) from supervised training, FT-Transformer achieves the highest clean test accuracy ($0.7647 \pm 0.0078$), highest macro F1 ($0.4801 \pm 0.0194$), and lowest normal false-positive rate ($0.2631 \pm 0.0247$) with $0.9833 \pm 0.0138$ withheld-attack recall ($0.5237 \pm 0.0109\text{ ms}$ per sample), while MLP achieves $0.9987 \pm 0.0007$ withheld-attack recall at $0.0017 \pm 0.0015\text{ ms}$ per sample. Controlled distribution-shift stress tests further show that feature masking ($p=0.15$) preserves higher macro F1 ($0.3818 \pm 0.0106$ for MLP) than additive Gaussian noise ($\sigma \in \{0.25, 0.50\}$) or affine scale-shift ($1.15x + 0.2$), which push normal false-positive rates to $1.0000 \pm 0.0000$ across all architectures.
+\end{abstract}
+
+\begin{IEEEkeywords}
+intrusion detection, unseen attack detection, distribution shift, tabular deep learning, autoencoder, anomaly thresholding, UNSW-NB15
+\end{IEEEkeywords}
+
+\section{Introduction}
+Machine-learning intrusion detection systems are commonly evaluated on closed-world splits where every test attack category appears during training. In real-world networks, novel attack patterns emerge and feature distributions shift as traffic evolves. High aggregate accuracy on majority classes can mask weak macro F1 on minority or withheld classes and elevated false-positive rates (FPR) under shifted inputs.
+
+Rather than claiming a novel architectural primitive, this study evaluates \textbf{how neural architecture selection, normal-traffic reconstruction thresholding, and input perturbations interact} in unseen-attack detection. We investigate four research questions on UNSW-NB15:
+\begin{itemize}
+    \item \textbf{RQ1 (Known vs.\ Withheld Generalization):} How do MLP, 1D-CNN, and FT-Transformer perform on familiar traffic classes versus attack categories withheld from supervised training?
+    \item \textbf{RQ2 (Distribution-Shift Sensitivity):} How do classification macro F1, withheld-attack recall, and normal FPR change under controlled feature perturbations?
+    \item \textbf{RQ3 (Hybrid Escalation):} How does pairing a multi-class classifier with a normal-traffic autoencoder at a validation-calibrated threshold $\tau$ behave on unseen attacks?
+    \item \textbf{RQ4 (Performance Trade-Offs):} What trade-offs exist among withheld-attack recall, normal FPR, and per-sample inference latency?
+\end{itemize}
+
+\section{Related Work}
+Moustafa and Slay introduced UNSW-NB15 to provide modern attack categories and realistic flow characteristics beyond legacy benchmarks \cite{moustafa2015unsw,moustafa2016evaluation}. UNSW-NB15 exhibits substantial class skew across normal traffic and nine attack categories (\textit{Generic}, \textit{Exploits}, \textit{Fuzzers}, \textit{DoS}, \textit{Reconnaissance}, \textit{Analysis}, \textit{Backdoor}, \textit{Shellcode}, and \textit{Worms}). For tabular deep learning, Gorishniy et al.\ \cite{gorishniy2021revisiting} showed that MLPs and attention-based feature tokenizers (FT-Transformer) provide strong tabular baselines, while reconstruction-based autoencoders \cite{goodfellow2016deep} detect anomalous deviations from normal behavior when thresholds are calibrated without test leakage.
+
+\section{Methodology}
+\subsection{Leakage-Safe Preprocessing and Holdout Protocol}
+We use the official UNSW-NB15 training partition (175,341 rows, 45 columns; 56,000 \textit{Normal} and 119,341 attack rows) and testing partition (82,332 rows, 45 columns; 37,000 \textit{Normal} and 45,332 attack rows). Both splits have zero explicit \texttt{NaN} entries and identical category sets, with strong imbalance across categories (training counts: \textit{Generic} 40,000, \textit{Exploits} 33,393, \textit{Fuzzers} 18,184, \textit{DoS} 12,264, \textit{Reconnaissance} 10,491, \textit{Analysis} 2,000, \textit{Backdoor} 1,746, \textit{Shellcode} 1,133, \textit{Worms} 130; testing counts: \textit{Generic} 18,871, \textit{Exploits} 11,132, \textit{Fuzzers} 6,062, \textit{DoS} 4,089, \textit{Reconnaissance} 3,496, \textit{Analysis} 677, \textit{Backdoor} 583, \textit{Shellcode} 378, \textit{Worms} 44) and high-cardinality categorical columns (\texttt{proto}: 133 train / 131 test; \texttt{service}: 13 values including \texttt{"-"} in 94,168 train and 47,153 test rows; \texttt{state}: 9 train / 7 test).
+
+To prevent leakage:
+\begin{enumerate}
+    \item Identifier and target columns (\texttt{id}, \texttt{label}, \texttt{attack\_cat}) are removed from input features $X$.
+    \item A stratified 15\% validation split is carved from the training partition \emph{before} fitting imputers, one-hot encoders, or standard scalers.
+    \item \textit{Analysis} and \textit{Backdoor} are withheld from supervised training rows, leaving 145,855 supervised training rows and 26,302 validation rows.
+    \item Median imputation + standardization (numerical) and constant imputation + one-hot encoding with unknown handling (categorical) fit strictly on the supervised training split, yielding $d = 194$ features.
+\end{enumerate}
+
+\subsection{Neural Architectures and CHUAD Decision Rule}
+We train three supervised classifiers with cross-entropy loss over the 8 known classes:
+\begin{itemize}
+    \item \textbf{TabularMLP:} Dense layers ($194 \rightarrow 256 \rightarrow 128 \rightarrow 8$) with \texttt{BatchNorm1d}, \texttt{ReLU}, and \texttt{Dropout} ($p=0.25$).
+    \item \textbf{FlowCNN1D:} Reshapes each 194-feature vector to $(1, 194)$ and applies two \texttt{Conv1d} blocks (64 and 128 channels, kernel size 3, padding 1) with \texttt{BatchNorm1d}, \texttt{ReLU}, \texttt{MaxPool1d} (stride 2), \texttt{Dropout} ($p=0.25$), and \texttt{AdaptiveAvgPool1d}(1) before the linear head.
+    \item \textbf{FT-Transformer:} Maps each feature $x_j$ to a $d_{\text{model}}=64$ token via learned per-feature weights and biases, prepends a learnable \texttt{[CLS]} token, passes through two \texttt{TransformerEncoderLayer} blocks (4 heads, feed-forward dimension 128, \texttt{GELU}, pre-norm), and classifies from the normalized \texttt{[CLS]} output.
+\end{itemize}
+
+A symmetric \textbf{TrafficAutoencoder} ($194 \rightarrow 128 \rightarrow 64 \rightarrow 32 \rightarrow 64 \rightarrow 128 \rightarrow 194$, \texttt{ReLU}, dropout $0.1$ on encoder hidden layers) trains strictly on normal training flows using MSE loss, $E(x) = \frac{1}{d}\sum_{j=1}^d (x_j - \hat{x}_j)^2$, with threshold $\tau = Q_{0.95}(E_{\text{normal}})$ calibrated on normal validation flows. CHUAD assigns:
+\begin{equation}
+D(x) =
+\begin{cases}
+\text{Known attack}, & C(x) \neq \text{Normal} \\
+\text{Suspicious}, & C(x) = \text{Normal} \land E(x) > \tau \\
+\text{Normal}, & \text{otherwise.}
+\end{cases}
+\end{equation}
+We treat withheld categories as \emph{unseen under our holdout protocol} rather than claiming real-world zero-day novelty.
+
+\section{Experimental Setup}
+Models train across seeds $\{42, 123, 2026\}$ on SDSU Innovator with batch size 256, Adam ($\text{lr}=10^{-3}$, weight decay $10^{-4}$), up to 40 epochs, and early stopping (patience 6). We evaluate clean test accuracy, macro F1, withheld-attack detection rate across \textit{Analysis} and \textit{Backdoor}, normal FPR, and per-sample inference latency, alongside four controlled perturbation conditions: additive Gaussian noise ($\sigma = 0.25$ and $\sigma = 0.50$), random feature masking ($p = 0.15$), and affine scale-shift ($1.15x + 0.2$).
+
+\section{Results}
+Table~\ref{tab:main_results} reports three-seed mean and standard deviation across all three architectures, and Table~\ref{tab:robustness} reports performance under controlled distribution shifts.
+
+\begin{table}[htbp]
+\centering
+\caption{CHUAD Multi-Seed Results on UNSW-NB15 Test Set (Seeds 42, 123, 2026; Mean $\pm$ Std)}
+\label{tab:main_results}
+\begin{tabular}{lccccc}
+\toprule
+Model & Acc & Macro F1 & Withheld Rec & Normal FPR & Lat (ms) \\
+\midrule
+MLP & $0.7626 \pm 0.0136$ & $0.4629 \pm 0.0136$ & $\mathbf{0.9987 \pm 0.0007}$ & $0.2844 \pm 0.0348$ & $\mathbf{0.0017 \pm 0.0015}$ \\
+1D-CNN & $0.6793 \pm 0.0077$ & $0.3913 \pm 0.0084$ & $0.9820 \pm 0.0122$ & $0.4378 \pm 0.0244$ & $0.0535 \pm 0.0011$ \\
+FT-Trans. & $\mathbf{0.7647 \pm 0.0078}$ & $\mathbf{0.4801 \pm 0.0194}$ & $0.9833 \pm 0.0138$ & $\mathbf{0.2631 \pm 0.0247}$ & $0.5237 \pm 0.0109$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[htbp]
+\centering
+\caption{Distribution-Shift Stress Test Across Seeds (Macro F1 / Withheld Recall / Normal FPR; Mean $\pm$ Std)}
+\label{tab:robustness}
+\begin{tabular}{lccc}
+\toprule
+Condition & MLP & 1D-CNN & FT-Transformer \\
+\midrule
+Clean & $0.4629 \pm 0.0136$ / $0.9987 \pm 0.0007$ / $0.2844 \pm 0.0348$ & $0.3913 \pm 0.0084$ / $0.9820 \pm 0.0122$ / $0.4378 \pm 0.0244$ & $0.4801 \pm 0.0194$ / $0.9833 \pm 0.0138$ / $0.2631 \pm 0.0247$ \\
+Noise ($\sigma=0.25$) & $0.3491 \pm 0.0088$ / $1.0000 \pm 0.0000$ / $1.0000 \pm 0.0000$ & $0.1673 \pm 0.0113$ / $1.0000 \pm 0.0000$ / $1.0000 \pm 0.0000$ & $0.2729 \pm 0.0201$ / $1.0000 \pm 0.0000$ / $1.0000 \pm 0.0000$ \\
+Noise ($\sigma=0.50$) & $0.2752 \pm 0.0051$ / $1.0000 \pm 0.0000$ / $1.0000 \pm 0.0000$ & $0.0588 \pm 0.0082$ / $1.0000 \pm 0.0000$ / $1.0000 \pm 0.0000$ & $0.1809 \pm 0.0162$ / $1.0000 \pm 0.0000$ / $1.0000 \pm 0.0000$ \\
+Masking ($p=0.15$) & $0.3818 \pm 0.0106$ / $0.9995 \pm 0.0004$ / $0.6611 \pm 0.0062$ & $0.3437 \pm 0.0162$ / $0.9958 \pm 0.0031$ / $0.7002 \pm 0.0202$ & $0.3742 \pm 0.0110$ / $0.9944 \pm 0.0019$ / $0.6568 \pm 0.0145$ \\
+Scale/Shift ($1.15x+0.2$) & $0.3304 \pm 0.0188$ / $1.0000 \pm 0.0000$ / $1.0000 \pm 0.0000$ & $0.1477 \pm 0.0180$ / $1.0000 \pm 0.0000$ / $1.0000 \pm 0.0000$ & $0.2642 \pm 0.0237$ / $1.0000 \pm 0.0000$ / $1.0000 \pm 0.0000$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Discussion, Error Analysis, and Limitations}
+\subsection{Architecture Comparison and Latency Trade-Offs}
+Across three seeds, \textbf{FT-Transformer} achieves the strongest clean macro F1 ($0.4801 \pm 0.0194$), accuracy ($0.7647 \pm 0.0078$), and lowest normal FPR ($0.2631 \pm 0.0247$), showing the benefit of self-attention over tabular feature tokens. However, \textbf{MLP} achieves nearly identical accuracy ($0.7626 \pm 0.0136$) and normal FPR ($0.2844 \pm 0.0348$), higher withheld recall ($0.9987 \pm 0.0007$), and roughly $308\times$ lower per-sample inference latency ($0.0017\text{ ms}$ vs.\ $0.5237\text{ ms}$). \textbf{1D-CNN} lags both on macro F1 ($0.3913 \pm 0.0084$) and normal FPR ($0.4378 \pm 0.0244$) because one-hot encoded and tabular columns do not form spatially ordered sequences.
+
+\subsection{Sensitivity vs.\ False-Alarm Trade-Off and Perturbation Failure Modes}
+While withheld-attack recall exceeds $0.98$ across all architectures, normal FPR ranges from $0.2631$ (FT-Transformer) to $0.4378$ (1D-CNN), illustrating the operational cost of aggressive attack sensitivity. Under additive Gaussian noise ($\sigma = 0.25, 0.50$) and affine scale-shift ($1.15x + 0.2$), normal FPR saturates at $1.0000 \pm 0.0000$ for every model because shifted inputs exceed the static threshold $\tau$ and trigger attack/anomaly flags, whereas random feature masking ($p=0.15$) preserves higher macro F1 ($0.3818 \pm 0.0106$ for MLP) and lower normal FPR ($0.6568 \pm 0.0145$ for FT-Transformer).
+
+Synthetic feature perturbations act as controlled stress tests rather than exact replicas of real-world traffic drift, and future work will examine threshold calibration and adaptive drift handling.
+
+\section{Conclusion}
+We presented CHUAD, a leak-free PyTorch benchmark evaluating MLP, 1D-CNN, and FT-Transformer classifiers alongside a validation-calibrated normal-traffic Autoencoder on UNSW-NB15 across three seeds, unseen-attack holdouts, and controlled input perturbations.
+
+
+\FloatBarrier
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
